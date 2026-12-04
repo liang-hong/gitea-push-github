@@ -6,9 +6,11 @@
   1. 读取仓库主目录 .github-sync.yml（固定位置/文件名），按 github.state 收敛到目标状态：
      enable   - GitHub 无同名仓库则创建（private 默认 true）；Push Mirror 缺失则创建（保留已存在者）
      suspend  - 删除指向本方案 GitHub 仓库的 Gitea Push Mirror；GitHub 仓库保留不删
-     remove/disable（缺省） - 不创建也不删除任何内容
+     disable  - 同 suspend：删除 Push Mirror，不创建、不改动 GitHub 仓库
+     remove   - 删除指向本方案 GitHub 仓库的 Push Mirror，并删除 GitHub 仓库
+     （缺省/未配置）- 未接管：不创建也不删除任何内容
      多分支规则：仅当全部分支都有该文件且内容一致（忽略注释）时才执行策略；
-     任一分支缺失或不一致 → 按 disable 处理（不报错）。state 值非法时报错。
+     任一分支缺失或不一致 → 按未接管处理（不报错）。state 值非法时报错。
   2. state=enable 时检查 GitHub 仓库是否存在：不存在则以 private=true（默认）创建（description 与 Gitea 一致）；
      已存在则按配置收敛可见性（PATCH）、默认分支与 description。
   3. state=enable 时检查 Gitea Push Mirror 是否存在，不存在则创建。
@@ -27,13 +29,14 @@
 仓库级配置：固定为仓库主目录 .github-sync.yml（不使用其他位置/文件名，见 examples/github-sync.yml）：
   github:
     state: enable    # enable=创建 GitHub 仓库并保留/补齐 Push Mirror
-                     # suspend=删除 Gitea Push Mirror（保留 GitHub 仓库，停止更新）
-                     # remove/disable=不创建不删除（默认，二者等同）
+                     # suspend/disable=删除 Gitea Push Mirror（保留 GitHub 仓库，停止更新）
+                     # remove=删除 Push Mirror 并删除 GitHub 仓库
+                     # 未配置=未接管（默认；不创建不删除）
     private: true    # GitHub 云端仓库可见性；默认 true（私有）
     default_branch: no-ci  # 可选；同时设置 Gitea 与 GitHub 云端仓库默认分支（未配置则不改动）
 
 多分支：仅当全部分支都有 .github-sync.yml 且内容一致（忽略注释）时才执行策略；
-任一分支缺失或不一致 → 按 disable 处理（不报错）。
+任一分支缺失或不一致 → 按未接管处理（不报错）。
 
 凭据来源（优先级从高到低，详见 README）：
   1. --credentials 指定的本地文件
@@ -83,9 +86,10 @@ DEFAULT_CREDENTIALS = "~/.config/gitea-push-github/gitea-push-github.env"
 REPO_CONFIG = ".github-sync.yml"
 PAGE_SIZE = 50
 
-# github.state 合法值；disable 等同 remove（缺省），详见 config_state()
+# github.state 合法值；disable 与 suspend 等价，详见 config_state()
 LEGAL_STATES = ("enable", "suspend", "remove", "disable")
-DEFAULT_STATE = "remove"
+# 未配置 state / 缺配置 / 分支不一致：未接管，不创建也不删除任何内容
+UNMANAGED_STATE = "unmanaged"
 
 # git 常见默认主分支名；分支参数为空时回退（优先 main，其次 master）
 DEFAULT_BRANCH_CANDIDATES = ("main", "master")
@@ -216,26 +220,27 @@ def parse_repo_config_text(text):
 
 
 def config_state(config):
-    """读取 github.state 并归一化。返回 "enable" / "suspend" / "remove"。
+    """读取 github.state 并归一化。返回 "enable" / "suspend" / "remove" / "unmanaged"。
 
-    缺配置、无 github 段或未写 state → 默认 "remove"（disable 等同 remove）。
+    缺配置、无 github 段或未写 state → "unmanaged"（未接管：不创建也不删除）。
+    disable 与 suspend 等价，归一化为 "suspend"。
     state 值非法时抛 ValueError，由调用方转为错误退出。
     """
     if not isinstance(config, dict):
-        return DEFAULT_STATE
+        return UNMANAGED_STATE
     section = config.get("github")
     if not isinstance(section, dict):
-        return DEFAULT_STATE
+        return UNMANAGED_STATE
     state = section.get("state")
     if state is None:
-        return DEFAULT_STATE
+        return UNMANAGED_STATE
     state = str(state).strip().lower()
     if state not in LEGAL_STATES:
         raise ValueError(
             f"github.state 非法: {state!r}（合法值: enable / suspend / remove / disable）"
         )
     if state == "disable":
-        state = DEFAULT_STATE
+        state = "suspend"
     return state
 
 
@@ -414,6 +419,41 @@ def github_create_repo(repo, private, token, description):
     return code, payload
 
 
+def github_delete_repo(owner, repo, token):
+    """删除 GitHub 仓库；204 成功，404 视为已不存在。"""
+    return http_request("DELETE", f"{GITHUB_API}/repos/{owner}/{repo}", github_headers(token))
+
+
+def remove_github_repo(owner, repo, token, dry_run=False):
+    """state=remove：删除 GitHub 仓库（幂等，404 视为成功）。
+
+    删除前校验 full_name 与预期 owner/repo 一致，避免误删同名仓库。
+    """
+    code, payload = github_get_repo(owner, repo, token)
+    if code == 404:
+        log(f"GitHub 仓库 {owner}/{repo} 不存在，无需删除")
+        return True
+    if code != 200 or not isinstance(payload, dict):
+        reason = payload.get("message", payload) if isinstance(payload, dict) else payload
+        log(f"GitHub 仓库检查失败 (HTTP {code}): {reason}")
+        return False
+    expected = f"{owner}/{repo}"
+    actual = str(payload.get("full_name") or "")
+    if actual.lower() != expected.lower():
+        log(f"GitHub 仓库标识不匹配（期望 {expected}，实际 {actual or '(空)'}），拒绝删除")
+        return False
+    if dry_run:
+        log(f"dry-run: 将删除 GitHub 仓库 {expected}")
+        return True
+    code, payload = github_delete_repo(owner, repo, token)
+    if code in (204, 404):
+        log(f"GitHub 仓库已删除: {expected}")
+        return True
+    reason = payload.get("message", payload) if isinstance(payload, dict) else payload
+    log(f"GitHub 仓库删除失败 (HTTP {code}): {reason}")
+    return False
+
+
 def gitea_list_repos(api_url, owner, token):
     """分页获取指定用户在 Gitea 上的全部仓库。"""
     repos = []
@@ -466,8 +506,8 @@ def load_repo_config_via_api(gitea_api_url, owner, repo, token):
     """按规则读取仓库统一配置（固定仓库主目录 .github-sync.yml）。
 
     多分支规则：仅当全部分支都有 .github-sync.yml 且内容一致（忽略注释，按解析结果
-    比较）时返回解析后的配置；任一分支缺失或不一致 → 返回 None（按 disable 处理，
-    不报错）。分支列表获取失败同样按 disable 处理（安全方向）。
+    比较）时返回解析后的配置；任一分支缺失或不一致 → 返回 None（未接管，不报错）。
+    分支列表获取失败同样返回 None（未接管，安全方向）。
     """
     branches = gitea_list_branches(gitea_api_url, owner, repo, token)
     if not branches:
@@ -476,14 +516,14 @@ def load_repo_config_via_api(gitea_api_url, owner, repo, token):
     for branch in branches:
         text = gitea_get_file(gitea_api_url, owner, repo, REPO_CONFIG, branch, token)
         if text is None:
-            log(f"{owner}/{repo}: 分支 {branch} 缺少 {REPO_CONFIG}，按 disable 处理")
+            log(f"{owner}/{repo}: 分支 {branch} 缺少 {REPO_CONFIG}，未接管（跳过）")
             return None
         texts.append(text)
     parsed = [parse_repo_config_text(text) for text in texts]
     first = parsed[0]
     for index, item in enumerate(parsed[1:], start=1):
         if item != first:
-            log(f"{owner}/{repo}: 分支间 {REPO_CONFIG} 内容不一致（忽略注释），按 disable 处理")
+            log(f"{owner}/{repo}: 分支间 {REPO_CONFIG} 内容不一致（忽略注释），未接管（跳过）")
             return None
     return first
 
@@ -558,7 +598,7 @@ def gitea_add_push_mirror(api_url, owner, repo, token, remote_address, username,
 
 
 def suspend_push_mirror(api_url, owner, repo, token, remote_address, dry_run=False):
-    """state=suspend：删除指向 remote_address 的 Gitea Push Mirror，保留 GitHub 仓库。"""
+    """删除指向 remote_address 的 Gitea Push Mirror，保留 GitHub 仓库（幂等）。"""
     code, payload = gitea_list_push_mirrors(api_url, owner, repo, token)
     if code != 200:
         reason = payload.get("message", payload) if isinstance(payload, dict) else payload
@@ -572,7 +612,7 @@ def suspend_push_mirror(api_url, owner, repo, token, remote_address, dry_run=Fal
         if isinstance(m, dict) and m.get("remote_address") == remote_address
     ]
     if not matches:
-        log(f"{owner}/{repo}: state=suspend，未找到匹配 Push Mirror ({remote_address})，无需删除")
+        log(f"{owner}/{repo}: 未找到匹配 Push Mirror ({remote_address})，无需删除")
         return True
 
     ok = True
@@ -599,12 +639,13 @@ def ensure_repo(owner, repo, creds, dry_run=False):
     """按仓库主目录 .github-sync.yml 的 github.state 幂等收敛到目标状态。返回是否成功。
 
     配置固定为仓库主目录 .github-sync.yml；多分支仓库仅当全部分支都有该文件且内容
-    一致（忽略注释）时执行策略，否则按 disable 处理（不报错）。
+    一致（忽略注释）时执行策略，否则按未接管处理（不报错）。
 
     state:
       enable  - GitHub 仓库缺失则创建（description 与 Gitea 一致）、已存在则按配置收敛可见性/默认分支/description；Gitea 默认分支也按配置收敛；Push Mirror 缺失则创建（保留已存在者）
-      suspend - 删除指向本方案 GitHub 的 Push Mirror（保留 GitHub 仓库，停止更新）
-      remove/disable（缺省） - 不创建也不删除任何内容（无操作）
+      suspend/disable - 删除指向本方案 GitHub 的 Push Mirror（保留 GitHub 仓库，停止更新）
+      remove  - 删除 Push Mirror 并删除 GitHub 仓库
+      （缺省/未配置） - 未接管：不创建也不删除任何内容
     非法 state 值报错并返回 False。dry_run=True 时只打印将执行的动作，不发起写操作。
     """
     github_username = creds.get("GITHUB_USERNAME")
@@ -623,9 +664,18 @@ def ensure_repo(owner, repo, creds, dry_run=False):
 
     remote_address = f"https://github.com/{github_username}/{repo}.git"
 
-    if state == "remove":
-        log(f"{owner}/{repo}: state=remove（默认），不创建/删除任何内容，跳过")
+    if state == UNMANAGED_STATE:
+        log(f"{owner}/{repo}: 未配置有效 state（未接管），不创建也不删除，跳过")
         return True
+
+    if state == "remove":
+        log(f"{owner}/{repo}: state=remove，停止同步并删除 GitHub 仓库 {github_username}/{repo}")
+        if not suspend_push_mirror(
+            gitea_api_url, owner, repo, gitea_token, remote_address, dry_run
+        ):
+            log(f"{owner}/{repo}: Push Mirror 删除失败，暂不删除 GitHub 仓库，下次重试")
+            return False
+        return remove_github_repo(github_username, repo, github_token, dry_run)
 
     if state == "suspend":
         return suspend_push_mirror(gitea_api_url, owner, repo, gitea_token, remote_address, dry_run)

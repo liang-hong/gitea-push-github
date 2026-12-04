@@ -563,6 +563,8 @@ GitHub does not support creating repositories on push, so a small idempotent "en
 - In `enable` state the script also reconciles GitHub repo visibility: existing repo is `PATCH`ed to the configured `private` value (public→private is automatic; private→public requires explicit `private: false` and logs a warning).
 - Safety: scan-all mode ignores local `--config` (each repo config read via Gitea API) to prevent one config from affecting all repos; added `--dry-run` to preview changes before any mutation.
 
+(Superseded by section 21: `remove` is now destructive, `disable` equals `suspend`, and missing config is `unmanaged`.)
+
 ## 17. Multi-branch Consistency and README Consolidation (2026-08-20)
 
 - `--config` removed; repo config is always read from the repo-root `.github-sync.yml` via the Gitea API (no other location or filename), because each repo carries its own push policy.
@@ -583,6 +585,14 @@ GitHub does not support creating repositories on push, so a small idempotent "en
 - GitHub does not support programmatic PAT creation/renewal; fine-grained tokens expire (max 1 year) and must be regenerated manually on the web.
 - SMTP is optional (e.g. QQ mail `smtp.qq.com` 465/587 with authorization code); without it, expiry is only logged.
 - The expiry notice is sent **once per expiry period**: a marker file `~/.local/state/gitea-push-github/token_expired` records that it was sent, is skipped on later runs while the token stays invalid, and is cleared automatically once the token becomes valid again.
+
+## 21. Destructive Remove and Disable Alias (2026-12-04)
+
+- `state: remove` is now destructive: delete the exact matching Gitea Push Mirror first (abort on failure, GitHub untouched), then delete the GitHub repo. GitHub 404 counts as success; a 200 whose `full_name` differs from `{owner}/{repo}` aborts with exit 1 (identity guard); DELETE 204/404 counted as success.
+- `state: disable` is now an alias of `suspend`: delete the matching Push Mirror only; never create, modify or delete the GitHub repo.
+- Missing config / no `github` section / no `state` now yields the internal `unmanaged` state (no-op) instead of the old default `remove`; otherwise making `remove` destructive would delete GitHub repos of every unconfigured repo.
+- Multi-branch missing/inconsistent config still yields no-op, now labelled `unmanaged` rather than `disable`, so a transient branch does not stop synchronization.
+- Dev/deploy split: changes are made in `~/gitprojects/gitea-push-github`; `~/gitea-push-github` is pull/deploy only.
 
 # End of Context
 

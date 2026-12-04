@@ -36,12 +36,12 @@
 | ---- | ---- |
 | 1 | 在 Gitea 创建仓库，按需在根目录添加 `.github-sync.yml`（默认不受管理） |
 | 2 | `git push` 到 Gitea |
-| 3 | cron 扫描或 post-receive hook 触发：按配置执行（建 GitHub 库 / 配置 Push Mirror / 停用） |
+| 3 | cron 扫描或 post-receive hook 触发：按配置执行（建 GitHub 库 / 配置 Push Mirror / 停用 / 删除） |
 | 4 | 之后每次 push，Gitea Push Mirror 自动同步到 GitHub（无需任何 CI） |
 
 **默认行为（安全优先）**：
 
-- 所有仓库默认**不受管理**（`state` 缺省等同 `remove`：不创建也不删除）；只有显式 `github.state: enable` 的仓库才会同步；
+- 所有仓库默认**不受管理**（缺配置或未写 `state` 即未接管：不创建也不删除）；只有显式 `github.state: enable` 的仓库才会同步；
 - GitHub 云端仓库默认**私有**（`private: true`），需要公开时显式设置 `private: false`。
 
 ## 2. 整体架构
@@ -81,11 +81,12 @@ Gitea（本地主仓库）
 **状态收敛（幂等 ensure）**：脚本对单个仓库执行：
 
 1. 读取仓库主目录 `.github-sync.yml`（固定位置/文件名，经 Gitea API）；
-2. 多分支仓库：仅当全部分支都有该文件且内容一致（忽略注释）时才执行策略，否则按 `disable` 处理（不报错）；
+2. 多分支仓库：仅当全部分支都有该文件且内容一致（忽略注释）时才执行策略，否则视为**未接管**（unmanaged，不报错）；
 3. `state: enable` → 检查/创建 GitHub 仓库并**收敛可见性**（PATCH）、按配置**收敛默认分支**（Gitea + GitHub PATCH）、**description 与 Gitea 一致**，检查/创建 Push Mirror；
-4. `state: suspend` → 删除指向本方案 GitHub 仓库的 Push Mirror（保留 GitHub 仓库，停止更新）；
-5. `state: remove` / `disable`（缺省）→ 不创建也不删除任何内容；
-6. GitHub Token 无效/过期（401）→ 删除该仓库 Push Mirror、SMTP 邮件提醒（可选配置，**只发一次**）、**不动云端 GitHub 数据**；更新凭据后下次运行自动重建。
+4. `state: suspend`（`disable` 同义）→ 删除指向本方案 GitHub 仓库的 Push Mirror（保留 GitHub 仓库，停止更新）；
+5. `state: remove` → 先删匹配的 Push Mirror，成功后再删同名 GitHub 仓库（不存在视为成功；`full_name` 不一致则拒绝删除）；
+6. 缺失配置 / 未写 `state` → 未接管（unmanaged），不创建也不删除任何内容；
+7. GitHub Token 无效/过期（401）→ 删除该仓库 Push Mirror、SMTP 邮件提醒（可选配置，**只发一次**）、**不动云端 GitHub 数据**；更新凭据后下次运行自动重建。
 
 **触发方式**（任选或并用）：
 - cron 全量扫描：新仓库最多延迟一个 cron 周期；
@@ -155,7 +156,7 @@ SMTP 字段全部可选：未配置时 Token 过期只记日志不发邮件。QQ
 ```yaml
 # 仓库级 Gitea -> GitHub 同步配置
 github:
-  state: disable   # enable / suspend / remove / disable；默认 disable（等同 remove）
+  state: enable    # enable / suspend / disable / remove；默认未接管（不创建也不删除）
   private: true    # GitHub 云端仓库可见性（创建时生效，之后每次收敛也生效）；默认 true
   default_branch: no-ci  # 可选；同时设置 Gitea 与 GitHub 云端仓库默认分支（未配置则不改动）
 ```
@@ -166,13 +167,16 @@ github:
 | ---- | ---- |
 | `enable` | 创建/补齐：GitHub 无同名仓库则创建（默认私有，**description 与 Gitea 一致**）；已存在则按配置**收敛可见性/默认分支/描述**（PATCH，Gitea 侧同步默认分支）；Push Mirror 缺失则创建（保留已存在者） |
 | `suspend` | 停止更新：删除指向本方案 GitHub 仓库的 Gitea Push Mirror；GitHub 仓库保留不删 |
-| `remove` / `disable` | 不受管理：不创建也不删除 GitHub 仓库 / Push Mirror（二者等同） |
+| `disable` | 同 `suspend`：删除匹配的 Push Mirror；没有对应 GitHub 仓库也不创建、不修改 |
+| `remove` | 彻底退出：先删除匹配的 Gitea Push Mirror，成功后再删除同名 GitHub 仓库（不可逆） |
 
 规则：
 
-- 缺少本文件、无 `github` 段或未写 `state` → 等同 `disable`：不创建/删除任何内容、**不报错**；
+- 缺少本文件、无 `github` 段或未写 `state` → **未接管（unmanaged）**：不创建/删除任何内容、**不报错**；不等同 `remove`，避免误删云端仓库；
+- `disable` 与 `suspend` 同义，仅为兼容旧配置保留；
 - `state` 为其他任何值（如 `foo` / `true`）→ **脚本报错，退出码 1**；
-- **多分支仓库**：仅当**全部分支**都有 `.github-sync.yml` 且内容一致（忽略注释）时才执行策略；任一分支缺失或不一致 → 按 `disable` 处理（不报错）；
+- `remove` 的硬约束：必须先成功删除 Push Mirror 才动 GitHub；GitHub 仓库 404 视为已删除；200 时校验 `full_name` 与 `{owner}/{repo}` 一致，不一致则拒绝删除并退出 1；
+- **多分支仓库**：仅当**全部分支**都有 `.github-sync.yml` 且内容一致（忽略注释）时才执行策略；任一分支缺失或不一致 → 未接管（不报错）；
 - 可见性：公开仓库 + 配置 `private: true` → 自动改回私有；私有仓库改公开需显式 `private: false`，脚本会打印警告；
 - `default_branch`（可选）：**同时设置 Gitea 与 GitHub** 云端仓库默认分支；仅 `state=enable` 时生效；GitHub 侧需该分支已同步到 GitHub（否则本次跳过并警告，镜像同步后下次运行生效）。分支参数为空时按 git 常见默认主分支名处理（优先 `main`，其次 `master`）。
 - **Token 过期自动处理**：`enable` 时先校验 GitHub Token（`GET /rate_limit`）；无效/过期（401）→ 删除该仓库 Push Mirror、SMTP 邮件提醒（需 SMTP 配置）、**不动云端 GitHub 数据**，退出码 1；**提醒只发一次**（状态记录于 `~/.local/state/gitea-push-github/token_expired`，token 恢复有效后自动清除，下次过期再提醒）；更新 `.env` 后下次运行自动重建 Push Mirror。
@@ -250,8 +254,10 @@ git push origin main
 ```
 
 - **启用**：`state: enable` → push 后（hook/cron）GitHub 自动建库（默认私有）、Push Mirror 自动配置、可见性收敛；
-- **停止更新**：`state: suspend` → push 后脚本删除该仓库的 Gitea Push Mirror，GitHub 仓库保留不删；
-- **退出管理**：`state: remove`（或 `disable`，或删除该文件）→ 已有 GitHub 仓库与 Push Mirror 均不会被删除或修改，脚本不报错；
+- **停止更新**：`state: suspend`（`disable` 同义）→ push 后脚本删除该仓库的 Gitea Push Mirror，GitHub 仓库保留不删；
+- **退出并删除云端仓库**：`state: remove` → push 后脚本先删该仓库的 Gitea Push Mirror，成功后再删除同名 GitHub 仓库；GitHub 仓库不存在视为成功，`full_name` 与配置不一致则拒绝删除；
+- **退出但保留云端仓库**：`state: suspend` / `disable`；或删除 `.github-sync.yml`（未接管，不删除任何内容）；
+- **警告**：`remove` 会删除 GitHub 云端仓库且**不可逆**（个人账号 90 天内可尝试恢复，fork 不恢复）；执行前确认仓库名并做好备份；
 - **修改可见性**：改 `private` 后 push，`enable` 状态下脚本会 PATCH 收敛；
 - **修改默认分支**：改 `default_branch` 后 push，`enable` 状态下脚本会同时 PATCH Gitea 与 GitHub 的默认分支；
 - **修改描述**：改 Gitea 仓库 description 后 push，`enable` 状态下脚本会把 GitHub 的 description（About）收敛为一致；
@@ -267,7 +273,7 @@ git push origin main
 
 | 步骤 | 动作 | 幂等判定 |
 | ---- | ---- | -------- |
-| 1 | 读取各分支 `.github-sync.yml` | 缺失/不一致 → 等同 `disable`（不报错）；`state` 非法 → 报错（退出码 1） |
+| 1 | 读取各分支 `.github-sync.yml` | 缺失/不一致 → 未接管（不报错）；`state` 非法 → 报错（退出码 1） |
 | 2 | GitHub `GET /repos/{owner}/{repo}` | 200 已存在：`private` 与配置不一致 → PATCH 收敛；404 进入创建 |
 | 3 | GitHub `POST /user/repos` | 仅当第 2 步返回 404 时执行；`private` 取配置（默认 `true`） |
 | 4 | GitHub `PATCH /repos/{owner}/{repo}` | 仅当第 2 步 200 且可见性、默认分支或 description 与配置/Gitea 不一致时执行 |
@@ -279,7 +285,9 @@ git push origin main
 
 **`state=suspend` 时**：Gitea `DELETE .../push_mirrors/{remote_name}`，仅删除 `remote_address` 精确匹配的 Push Mirror；GitHub 仓库不动。
 
-**退出码**：`0` 成功（含 `remove/disable` 跳过）、`1` 失败（含 `state` 非法）；全量模式汇总所有仓库，存在失败时返回 `1`。
+**`state=remove` 时**：同一 `DELETE .../push_mirrors/{remote_name}` 先执行，失败则终止且不动 GitHub；成功后 `GET /repos/{owner}/{repo}`，404 视为已完成，200 校验 `full_name` 与 `{owner}/{repo}` 一致后 `DELETE`（204/404 均视为成功）；`--dry-run` 只打印不删除。
+
+**退出码**：`0` 成功（含未接管跳过、remove 时 GitHub 仓库不存在）、`1` 失败（含 `state` 非法、`full_name` 不匹配、Push Mirror 删除失败）；全量模式汇总所有仓库，存在失败时返回 `1`。
 
 ## 7. 与 CI 方案的对比
 
@@ -297,10 +305,11 @@ git push origin main
 | 场景 | 预期结果 |
 | ---- | -------- |
 | 新仓库，`state: enable` | GitHub 自动建库（默认私有），Push Mirror 自动创建 |
-| 仓库无 `.github-sync.yml` | 等同 `disable`：不产生任何 GitHub 调用，已有 Push Mirror 不动，不报错 |
-| `state: remove` / `disable` | 同上，跳过 |
+| 仓库无 `.github-sync.yml`、无 `github` 段或未写 `state` | 未接管：不产生任何 GitHub 调用，已有 Push Mirror 不动，不报错 |
+| `state: disable` | 同 `suspend`：删除匹配的 Push Mirror，保留 GitHub 仓库 |
+| `state: remove` | 先删 Push Mirror，再删同名 GitHub 仓库；GitHub 库不存在也成功；`full_name` 不匹配则报错退出 1 |
 | `state: suspend` | 删除匹配的 Gitea Push Mirror，保留 GitHub 仓库 |
-| 多分支：任一分支缺文件或内容不一致 | 按 `disable` 处理，不报错 |
+| 多分支：任一分支缺文件或内容不一致 | 未接管，不报错 |
 | 多分支：全部分支一致（仅注释不同） | 正常执行策略 |
 | `state` 为非法值（如 `foo` / `true`） | 报错，退出码 1 |
 | 已存在仓库可见性与配置不一致（`enable`） | PATCH 收敛可见性；公开改私有自动，私有改公开需显式 `private: false` 并打印警告 |
@@ -322,7 +331,7 @@ python3 -m unittest discover -s tests -v
 - `.gitignore` 已忽略 `*.env` / `.env`，防止误提交；
 - 遵循最小权限：GitHub Token 仅授予本方案所需 scope；Gitea Token 勾选 `read:user` + `write:repository`（`read:user` 供 cron 全量扫描，`write:repository` 供镜像管理）；
 - post-receive hook 内容存于 Gitea 数据库（非仓库文件）；建议使用绝对路径与日志重定向；
-- 非破坏性方向：脚本只创建缺失的 GitHub 仓库与 Mirror、按配置收敛可见性、按 `suspend` 精确删除匹配 Mirror；`remove/disable` 及缺失配置一律不动已有内容。
+- **破坏性边界**：`enable` 只创建/补齐与收敛；`suspend`/`disable` 只删匹配的 Push Mirror；仅 `state: remove` 会删除 GitHub 云端仓库，且必须先成功删除 Push Mirror 并通过 `full_name` 校验；未接管（缺失配置）一律不动已有内容。
 
 ## 11. 参考资料
 
