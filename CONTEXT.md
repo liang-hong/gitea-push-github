@@ -596,10 +596,18 @@ GitHub does not support creating repositories on push, so a small idempotent "en
 
 ## 22. Missing Config Defaults to Disable (2026-12-04)
 
-- The `unmanaged` state is removed: missing `.github-sync.yml`, no `github` section, or no `state` now defaults to `disable` (internal `suspend`), exactly like an explicit `state: disable`. Multi-branch repos with a missing or inconsistent config follow the same path.
+- The `unmanaged` state is removed: missing `.github-sync.yml`, no `github` section, or no `state` now defaults to `disable` (internal `suspend`), exactly like an explicit `state: disable`. (Superseded by section 23: the config source is now the `sync-config` branch only.)
 - `disable` only deletes the exact matching Gitea Push Mirror; it never creates one and never calls GitHub APIs, so the GitHub repo stays untouched.
 - Rationale: one mental model — anything not explicitly `enable` is `disable`; the no-op `unmanaged` state added earlier the same day made the default ambiguous and easy to misread.
 - `remove` remains the only destructive state, keeping the mirror-first ordering and `full_name` identity guard from section 21.
 
-# End of Context
+## 23. Config Moves to Orphan Branch `sync-config` (2026-12-04)
 
+- Repo config is now read **only** from the root `.github-sync.yml` of the orphan branch `sync-config` (`CONFIG_BRANCH`). Code branches are ignored entirely; `gitea_list_branches` was removed and the read costs one Gitea API call.
+- Missing branch or missing file → `None` → `disable` (delete the exact matching Push Mirror, keep the GitHub repo), consistent with section 22.
+- Rationale: the old all-branches-identical rule effectively demanded the same config on every branch and blocked enabling a repo without copying the file everywhere. The orphan branch decouples config from code history: one root commit, one file, never merged, never checked out for development.
+- Trade-offs accepted: Gitea Push Mirror has no branch filter, so `sync-config` (and the config content) is mirrored to GitHub — never put secrets there; the branch is a git oddity (unrelated history, cannot merge normally, empty checkout); on an empty repo pushing it first would make it the default branch, so create it only after the code branch exists.
+- Migration order: create `sync-config` with content identical to the old config (old deployed script still requires all branches to match, so adding it is safe) → deploy the new script → remove the stale `.github-sync.yml` from code branches.
+- Supersedes the multi-branch consistency rule in section 17 and the multi-branch sentence in section 22.
+
+# End of Context

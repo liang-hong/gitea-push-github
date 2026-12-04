@@ -34,7 +34,7 @@
 
 | 步骤 | 操作 |
 | ---- | ---- |
-| 1 | 在 Gitea 创建仓库，按需在根目录添加 `.github-sync.yml`（默认不受管理） |
+| 1 | 在 Gitea 创建仓库，按需在 orphan 分支 `sync-config` 根目录添加 `.github-sync.yml`（默认不受管理） |
 | 2 | `git push` 到 Gitea |
 | 3 | cron 扫描或 post-receive hook 触发：按配置执行（建 GitHub 库 / 配置 Push Mirror / 停用 / 删除） |
 | 4 | 之后每次 push，Gitea Push Mirror 自动同步到 GitHub（无需任何 CI） |
@@ -80,8 +80,8 @@ Gitea（本地主仓库）
 
 **状态收敛（幂等 ensure）**：脚本对单个仓库执行：
 
-1. 读取仓库主目录 `.github-sync.yml`（固定位置/文件名，经 Gitea API）；
-2. 多分支仓库：仅当全部分支都有该文件且内容一致（忽略注释）时才执行策略，否则按 **disable** 处理（不报错）；
+1. 读取 **orphan 分支 `sync-config`** 根目录的 `.github-sync.yml`（固定分支/位置/文件名，经 Gitea API）；
+2. 该分支不存在或文件缺失 → 按 **disable** 处理（不报错），与代码分支数量、内容无关；
 3. `state: enable` → 检查/创建 GitHub 仓库并**收敛可见性**（PATCH）、按配置**收敛默认分支**（Gitea + GitHub PATCH）、**description 与 Gitea 一致**，检查/创建 Push Mirror；
 4. `state: suspend`（`disable` 同义）→ 删除指向本方案 GitHub 仓库的 Push Mirror（保留 GitHub 仓库，停止更新）；
 5. `state: remove` → 先删匹配的 Push Mirror，成功后再删同名 GitHub 仓库（不存在视为成功；`full_name` 不一致则拒绝删除）；
@@ -151,7 +151,18 @@ SMTP 字段全部可选：未配置时 Token 过期只记日志不发邮件。QQ
 
 ### 5.2 仓库内同步配置 `.github-sync.yml`
 
-每个仓库在**主目录**放一个 `.github-sync.yml`（固定文件名/位置，其他位置无效）声明自己的推送策略：
+每个仓库在 **orphan 分支 `sync-config` 的根目录**放一个 `.github-sync.yml`（固定分支/文件名/位置，其他位置无效）声明自己的推送策略。该分支只有一个根提交、只含此文件，与代码分支互不相干；配置会随 Push Mirror 推到 GitHub（不要放密钥）。
+
+创建/更新该分支（在仓库内执行，不会带入代码历史）：
+
+```bash
+git checkout --orphan sync-config
+git rm -rf .
+printf 'github:\n  state: enable\n' > .github-sync.yml
+git add .github-sync.yml
+git commit -m "chore: add github sync config"
+git push origin sync-config
+```
 
 ```yaml
 # 仓库级 Gitea -> GitHub 同步配置
@@ -176,7 +187,7 @@ github:
 - `disable` 与 `suspend` 同义，也是缺配置时的默认行为；
 - `state` 为其他任何值（如 `foo` / `true`）→ **脚本报错，退出码 1**；
 - `remove` 的硬约束：必须先成功删除 Push Mirror 才动 GitHub；GitHub 仓库 404 视为已删除；200 时校验 `full_name` 与 `{owner}/{repo}` 一致，不一致则拒绝删除并退出 1；
-- **多分支仓库**：仅当**全部分支**都有 `.github-sync.yml` 且内容一致（忽略注释）时才执行策略；任一分支缺失或不一致 → 按 disable 处理（不报错）；
+- **只读 `sync-config` 分支**：代码分支上的 `.github-sync.yml` 不再读取；该分支或文件不存在 → 按 disable 处理（不报错）；
 - 可见性：公开仓库 + 配置 `private: true` → 自动改回私有；私有仓库改公开需显式 `private: false`，脚本会打印警告；
 - `default_branch`（可选）：**同时设置 Gitea 与 GitHub** 云端仓库默认分支；仅 `state=enable` 时生效；GitHub 侧需该分支已同步到 GitHub（否则本次跳过并警告，镜像同步后下次运行生效）。分支参数为空时按 git 常见默认主分支名处理（优先 `main`，其次 `master`）。
 - **Token 过期自动处理**：`enable` 时先校验 GitHub Token（`GET /rate_limit`）；无效/过期（401）→ 删除该仓库 Push Mirror、SMTP 邮件提醒（需 SMTP 配置）、**不动云端 GitHub 数据**，退出码 1；**提醒只发一次**（状态记录于 `~/.local/state/gitea-push-github/token_expired`，token 恢复有效后自动清除，下次过期再提醒）；更新 `.env` 后下次运行自动重建 Push Mirror。
@@ -245,13 +256,16 @@ exec /path/to/gitea-push-github/sync/gitea_github_sync.py \
 
 ### 5.5 启用 / 修改 / 停用
 
-所有操作都在目标仓库主目录改 `.github-sync.yml` 并 push 即可（无需改脚本）：
+所有操作都在目标仓库的 `sync-config` 分支改 `.github-sync.yml` 并 push 即可（无需改脚本）：
 
 ```bash
-# 启用同步：state: enable（并按需调整 private）
+git checkout sync-config
+# 编辑 .github-sync.yml（state: enable 并按需调整 private）
 git commit -m "chore: set github sync state to enable"
-git push origin main
+git push origin sync-config
 ```
+
+> 从旧版（配置放在代码分支）迁移：先在 `sync-config` 提交与旧配置**相同**的内容（旧脚本要求全部分支一致，因此提前加分支不会破坏旧逻辑），再部署新脚本，最后删除代码分支上的旧配置。
 
 - **启用**：`state: enable` → push 后（hook/cron）GitHub 自动建库（默认私有）、Push Mirror 自动配置、可见性收敛；
 - **停止更新**：`state: suspend`（`disable` 同义）→ push 后脚本删除该仓库的 Gitea Push Mirror，GitHub 仓库保留不删；
@@ -273,7 +287,7 @@ git push origin main
 
 | 步骤 | 动作 | 幂等判定 |
 | ---- | ---- | -------- |
-| 1 | 读取各分支 `.github-sync.yml` | 缺失/不一致 → 按 disable 处理（不报错）；`state` 非法 → 报错（退出码 1） |
+| 1 | 读取 `sync-config` 分支 `.github-sync.yml` | 分支/文件缺失 → 按 disable 处理（不报错）；`state` 非法 → 报错（退出码 1） |
 | 2 | GitHub `GET /repos/{owner}/{repo}` | 200 已存在：`private` 与配置不一致 → PATCH 收敛；404 进入创建 |
 | 3 | GitHub `POST /user/repos` | 仅当第 2 步返回 404 时执行；`private` 取配置（默认 `true`） |
 | 4 | GitHub `PATCH /repos/{owner}/{repo}` | 仅当第 2 步 200 且可见性、默认分支或 description 与配置/Gitea 不一致时执行 |
@@ -309,8 +323,8 @@ git push origin main
 | `state: disable` | 同 `suspend`：删除匹配的 Push Mirror，保留 GitHub 仓库 |
 | `state: remove` | 先删 Push Mirror，再删同名 GitHub 仓库；GitHub 库不存在也成功；`full_name` 不匹配则报错退出 1 |
 | `state: suspend` | 删除匹配的 Gitea Push Mirror，保留 GitHub 仓库 |
-| 多分支：任一分支缺文件或内容不一致 | 按 disable 处理，不报错 |
-| 多分支：全部分支一致（仅注释不同） | 正常执行策略 |
+| 无 `sync-config` 分支或该分支无配置文件 | 按 disable 处理（删匹配 Mirror，保留 GitHub 仓库），不报错 |
+| 代码分支上有旧配置但 `sync-config` 无 | 旧配置被忽略，按 disable 处理 |
 | `state` 为非法值（如 `foo` / `true`） | 报错，退出码 1 |
 | 已存在仓库可见性与配置不一致（`enable`） | PATCH 收敛可见性；公开改私有自动，私有改公开需显式 `private: false` 并打印警告 |
 | 配置 `default_branch`（分支已同步） | PATCH 设置 Gitea 与 GitHub 默认分支 |

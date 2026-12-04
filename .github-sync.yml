@@ -9,8 +9,8 @@
 # 缺配置、无 github 段或未写 state → 默认 disable（等同 suspend）：删除 Push Mirror，保留 GitHub 仓库。
 # 注意：state 写成其他任何值（如 foo / true）都会导致脚本报错（退出码 1）。
 #
-# 多分支仓库：仅当全部分支都有本文件且内容一致（忽略注释）时才执行策略；
-# 任一分支缺失或不一致 → 按 disable 处理（不报错）。请同步所有分支。
+# 本文件放在 orphan 分支 sync-config 的根目录（该分支只含本文件，与代码分支无关）；
+# 代码分支上的本文件不再读取。sync-config 分支或文件缺失 → 按 disable 处理（不报错）。
 github:
   state: enable    # 本仓库启用同步
   private: false   # 云端仓库公开
