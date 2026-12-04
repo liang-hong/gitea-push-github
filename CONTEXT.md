@@ -563,7 +563,7 @@ GitHub does not support creating repositories on push, so a small idempotent "en
 - In `enable` state the script also reconciles GitHub repo visibility: existing repo is `PATCH`ed to the configured `private` value (public→private is automatic; private→public requires explicit `private: false` and logs a warning).
 - Safety: scan-all mode ignores local `--config` (each repo config read via Gitea API) to prevent one config from affecting all repos; added `--dry-run` to preview changes before any mutation.
 
-(Superseded by section 21: `remove` is now destructive, `disable` equals `suspend`, and missing config is `unmanaged`.)
+(Superseded by sections 21 and 22: `remove` is now destructive, `disable` equals `suspend`, and missing config defaults to `disable`.)
 
 ## 17. Multi-branch Consistency and README Consolidation (2026-08-20)
 
@@ -590,9 +590,16 @@ GitHub does not support creating repositories on push, so a small idempotent "en
 
 - `state: remove` is now destructive: delete the exact matching Gitea Push Mirror first (abort on failure, GitHub untouched), then delete the GitHub repo. GitHub 404 counts as success; a 200 whose `full_name` differs from `{owner}/{repo}` aborts with exit 1 (identity guard); DELETE 204/404 counted as success.
 - `state: disable` is now an alias of `suspend`: delete the matching Push Mirror only; never create, modify or delete the GitHub repo.
-- Missing config / no `github` section / no `state` now yields the internal `unmanaged` state (no-op) instead of the old default `remove`; otherwise making `remove` destructive would delete GitHub repos of every unconfigured repo.
-- Multi-branch missing/inconsistent config still yields no-op, now labelled `unmanaged` rather than `disable`, so a transient branch does not stop synchronization.
+- (Superseded by section 22) Missing config / no `github` section / no `state` briefly yielded the internal `unmanaged` state (no-op); it was removed the same day in favor of defaulting to `disable`.
+- (Superseded by section 22) Multi-branch missing/inconsistent config briefly used `unmanaged` too; it now follows the same `disable` path.
 - Dev/deploy split: changes are made in `~/gitprojects/gitea-push-github`; `~/gitea-push-github` is pull/deploy only.
+
+## 22. Missing Config Defaults to Disable (2026-12-04)
+
+- The `unmanaged` state is removed: missing `.github-sync.yml`, no `github` section, or no `state` now defaults to `disable` (internal `suspend`), exactly like an explicit `state: disable`. Multi-branch repos with a missing or inconsistent config follow the same path.
+- `disable` only deletes the exact matching Gitea Push Mirror; it never creates one and never calls GitHub APIs, so the GitHub repo stays untouched.
+- Rationale: one mental model — anything not explicitly `enable` is `disable`; the no-op `unmanaged` state added earlier the same day made the default ambiguous and easy to misread.
+- `remove` remains the only destructive state, keeping the mirror-first ordering and `full_name` identity guard from section 21.
 
 # End of Context
 

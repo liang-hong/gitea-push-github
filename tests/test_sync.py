@@ -117,9 +117,9 @@ class CredentialsTest(unittest.TestCase):
 
 
 class ConfigTest(unittest.TestCase):
-    def test_missing_config_is_unmanaged(self):
-        self.assertEqual(sync.config_state(None), "unmanaged")
-        self.assertEqual(sync.config_state({}), "unmanaged")
+    def test_missing_config_defaults_to_suspend(self):
+        self.assertEqual(sync.config_state(None), "suspend")
+        self.assertEqual(sync.config_state({}), "suspend")
 
     def test_min_parser(self):
         text = """# 注释\ngithub:\n  state: enable\n  private: false\n"""
@@ -138,9 +138,9 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(sync.config_state(cfg), "enable")
         self.assertTrue(sync.config_private(cfg))
 
-    def test_state_defaults_unmanaged(self):
+    def test_state_defaults_to_suspend(self):
         cfg = sync.parse_repo_config_text("github:\n  private: true\n")
-        self.assertEqual(sync.config_state(cfg), "unmanaged")
+        self.assertEqual(sync.config_state(cfg), "suspend")
 
     def test_state_disable_equals_suspend(self):
         cfg = sync.parse_repo_config_text("github:\n  state: disable\n")
@@ -202,11 +202,11 @@ class RepoConfigApiTest(unittest.TestCase):
         cfg = self._call(["main", "dev"], {"main": text, "dev": text})
         self.assertEqual(sync.config_state(cfg), "enable")
 
-    def test_missing_on_any_branch_unmanaged(self):
+    def test_missing_on_any_branch_disable(self):
         cfg = self._call(["main", "dev"], {"main": "github:\n  state: enable\n", "dev": None})
         self.assertIsNone(cfg)
 
-    def test_content_differs_unmanaged(self):
+    def test_content_differs_disable(self):
         cfg = self._call(["main", "dev"], {
             "main": "github:\n  state: enable\n",
             "dev": "github:\n  state: suspend\n",
@@ -220,10 +220,10 @@ class RepoConfigApiTest(unittest.TestCase):
         })
         self.assertEqual(sync.config_state(cfg), "enable")
 
-    def test_no_branches_unmanaged(self):
+    def test_no_branches_disable(self):
         self.assertIsNone(self._call([], {}))
 
-    def test_branches_list_failure_unmanaged(self):
+    def test_branches_list_failure_disable(self):
         def handler(request, **kwargs):
             url = request.full_url
             if request.method == "GET" and "/branches" in url and self.GITEA in url:
@@ -962,18 +962,41 @@ class SyncMainTest(unittest.TestCase):
             rc = sync.main(self.base_args() + ["--repo-name", "repo", "--dry-run"])
         self.assertEqual(rc, 0)
 
-    def test_single_repo_config_missing_unmanaged_noop(self):
+    def test_single_repo_config_missing_disables(self):
+        calls = []
+
         def base_handler(request, **kwargs):
-            raise AssertionError(f"不应发起 API 调用: {request.method} {request.full_url}")
+            calls.append(request)
+            url = request.full_url
+            if request.method == "GET" and "push_mirrors" in url:
+                return make_response(200, [{
+                    "remote_address": "https://github.com/octocat/repo.git",
+                    "remote_name": "push_mirror_1",
+                }])
+            if request.method == "DELETE" and url.endswith("/push_mirrors/push_mirror_1"):
+                return make_response(204, None)
+            raise AssertionError(f"unexpected {request.method} {url}")
 
         handler = with_api_config(base_handler, repo_texts={"repo": {}})
         with fake_urlopen(side_effect=handler):
             rc = sync.main(self.base_args() + ["--repo-name", "repo"])
         self.assertEqual(rc, 0)
+        self.assertEqual([c.method for c in calls], ["GET", "DELETE"])
 
-    def test_single_repo_config_multi_branch_inconsistent_unmanaged_noop(self):
+    def test_single_repo_config_multi_branch_inconsistent_disables(self):
+        calls = []
+
         def base_handler(request, **kwargs):
-            raise AssertionError(f"不应发起 API 调用: {request.method} {request.full_url}")
+            calls.append(request)
+            url = request.full_url
+            if request.method == "GET" and "push_mirrors" in url:
+                return make_response(200, [{
+                    "remote_address": "https://github.com/octocat/repo.git",
+                    "remote_name": "push_mirror_1",
+                }])
+            if request.method == "DELETE" and url.endswith("/push_mirrors/push_mirror_1"):
+                return make_response(204, None)
+            raise AssertionError(f"unexpected {request.method} {url}")
 
         handler = with_api_config(base_handler, branches=("main", "dev"), repo_texts={
             "repo": {
@@ -984,13 +1007,13 @@ class SyncMainTest(unittest.TestCase):
         with fake_urlopen(side_effect=handler):
             rc = sync.main(self.base_args() + ["--repo-name", "repo"])
         self.assertEqual(rc, 0)
+        self.assertEqual([c.method for c in calls], ["GET", "DELETE"])
 
-    def test_scan_all_skips_special_and_unmanaged(self):
+    def test_scan_all_skips_special_repos(self):
         repos = [
             {"name": "empty-repo", "empty": True, "archived": False, "mirror": False},
             {"name": "archived-repo", "empty": False, "archived": True, "mirror": False},
             {"name": "mirror-repo", "empty": False, "archived": False, "mirror": True},
-            {"name": "disabled-repo", "empty": False, "archived": False, "mirror": False},
         ]
 
         def base_handler(request, **kwargs):
@@ -999,8 +1022,7 @@ class SyncMainTest(unittest.TestCase):
                 return make_response(200, repos)
             raise AssertionError(f"unexpected {request.method} {url}")
 
-        # disabled-repo 无配置(404) -> 未接管，跳过
-        handler = with_api_config(base_handler, repo_texts={"disabled-repo": {}})
+        handler = with_api_config(base_handler)
         with fake_urlopen(side_effect=handler):
             rc = sync.main(self.base_args())
         self.assertEqual(rc, 0)

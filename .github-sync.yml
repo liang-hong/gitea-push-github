@@ -6,11 +6,11 @@
 #   disable  - 同 suspend（兼容旧配置保留）
 #   remove   - 彻底退出：先删除匹配的 Gitea Push Mirror，成功后删除同名 GitHub 仓库（不可逆）
 #
-# 缺配置、无 github 段或未写 state → 未接管（unmanaged）：不创建也不删除任何内容。
+# 缺配置、无 github 段或未写 state → 默认 disable（等同 suspend）：删除 Push Mirror，保留 GitHub 仓库。
 # 注意：state 写成其他任何值（如 foo / true）都会导致脚本报错（退出码 1）。
 #
 # 多分支仓库：仅当全部分支都有本文件且内容一致（忽略注释）时才执行策略；
-# 任一分支缺失或不一致 → 未接管（不报错）。请同步所有分支。
+# 任一分支缺失或不一致 → 按 disable 处理（不报错）。请同步所有分支。
 github:
   state: enable    # 本仓库启用同步
   private: false   # 云端仓库公开
