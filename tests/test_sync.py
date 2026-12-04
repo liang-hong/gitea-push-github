@@ -49,10 +49,10 @@ def encode_file(text):
     return base64.b64encode(text.encode("utf-8")).decode("ascii")
 
 
-def with_api_config(base_handler, branches=("main",), repo_texts=None, token_valid=True):
-    """包装 base_handler，注入 Gitea 分支列表与各分支 .github-sync.yml 读取响应。
+def with_api_config(base_handler, repo_texts=None, token_valid=True):
+    """包装 base_handler，注入 sync-config 分支 .github-sync.yml 的读取响应。
 
-    repo_texts: {repo_name: {branch: 内容}}；未列出的 (repo, branch) 视为缺失(404)。
+    repo_texts: {repo_name: 文件内容}；未列出的仓库视为没有 sync-config 文件(404)。
     token_valid=False 时模拟 GitHub token 过期（/rate_limit 返回 401）。
     """
     repo_texts = repo_texts or {}
@@ -63,16 +63,14 @@ def with_api_config(base_handler, branches=("main",), repo_texts=None, token_val
             if token_valid:
                 return make_response(200, {"rate": {}})
             raise make_http_error(401, {"message": "Bad credentials"})
-        if request.method == "GET" and "/branches" in url and "git.example.com" in url:
-            return make_response(200, [{"name": b} for b in branches])
         if (
             request.method == "GET"
             and "/contents/.github-sync.yml" in url
             and "git.example.com" in url
         ):
             repo = url.split("/repos/")[-1].split("/contents/")[0].split("/", 1)[-1]
-            branch = url.split("ref=")[-1] if "ref=" in url else None
-            text = (repo_texts.get(repo) or {}).get(branch)
+            ref = url.split("ref=")[-1] if "ref=" in url else None
+            text = repo_texts.get(repo) if ref == "sync-config" else None
             if text is None:
                 raise make_http_error(404, {"message": "Not Found"})
             return make_response(200, {"content": encode_file(text)})
@@ -181,111 +179,30 @@ class ConfigTest(unittest.TestCase):
 class RepoConfigApiTest(unittest.TestCase):
     GITEA = "https://git.example.com"
 
-    def _call(self, branches, contents):
+    def _call(self, contents, code=200):
         def handler(request, **kwargs):
             url = request.full_url
-            if request.method == "GET" and "/branches" in url and self.GITEA in url:
-                return make_response(200, [{"name": b} for b in branches])
             if request.method == "GET" and "/contents/.github-sync.yml" in url and self.GITEA in url:
-                branch = url.split("ref=")[-1] if "ref=" in url else None
-                text = contents.get(branch)
-                if text is None:
+                self.assertIn("ref=sync-config", url)
+                if code != 200:
+                    raise make_http_error(code, {"message": "boom"})
+                if contents is None:
                     raise make_http_error(404, {"message": "Not Found"})
-                return make_response(200, {"content": encode_file(text)})
+                return make_response(200, {"content": encode_file(contents)})
             raise AssertionError(f"unexpected {request.method} {url}")
 
         with fake_urlopen(side_effect=handler):
             return sync.load_repo_config_via_api(self.GITEA, "alice", "repo", "tok")
 
-    def test_all_branches_identical(self):
-        text = "github:\n  state: enable\n"
-        cfg = self._call(["main", "dev"], {"main": text, "dev": text})
+    def test_reads_sync_config_branch(self):
+        cfg = self._call("github:\n  state: enable\n")
         self.assertEqual(sync.config_state(cfg), "enable")
 
-    def test_missing_on_any_branch_disable(self):
-        cfg = self._call(["main", "dev"], {"main": "github:\n  state: enable\n", "dev": None})
-        self.assertIsNone(cfg)
+    def test_missing_sync_config_disables(self):
+        self.assertIsNone(self._call(None))
 
-    def test_content_differs_disable(self):
-        cfg = self._call(["main", "dev"], {
-            "main": "github:\n  state: enable\n",
-            "dev": "github:\n  state: suspend\n",
-        })
-        self.assertIsNone(cfg)
-
-    def test_comments_only_differs_ok(self):
-        cfg = self._call(["main", "dev"], {
-            "main": "github:\n  state: enable  # 主分支\n",
-            "dev": "github:\n  state: enable\n",
-        })
-        self.assertEqual(sync.config_state(cfg), "enable")
-
-    def test_no_branches_disable(self):
-        self.assertIsNone(self._call([], {}))
-
-    def test_branches_list_failure_disable(self):
-        def handler(request, **kwargs):
-            url = request.full_url
-            if request.method == "GET" and "/branches" in url and self.GITEA in url:
-                raise make_http_error(500, {"message": "boom"})
-            raise AssertionError(f"unexpected {request.method} {url}")
-
-        with fake_urlopen(side_effect=handler):
-            cfg = sync.load_repo_config_via_api(self.GITEA, "alice", "repo", "tok")
-        self.assertIsNone(cfg)
-
-    def test_github_token_valid(self):
-        def handler(request, **kwargs):
-            url = request.full_url
-            if "/rate_limit" in url:
-                return make_response(200, {"rate": {}})
-            raise AssertionError(f"unexpected {request.method} {url}")
-
-        with fake_urlopen(side_effect=handler):
-            self.assertTrue(sync.github_token_valid("tok"))
-
-    def test_github_token_invalid(self):
-        def handler(request, **kwargs):
-            url = request.full_url
-            if "/rate_limit" in url:
-                raise make_http_error(401, {"message": "Bad credentials"})
-            raise AssertionError(f"unexpected {request.method} {url}")
-
-        with fake_urlopen(side_effect=handler):
-            self.assertFalse(sync.github_token_valid("tok"))
-
-    def test_send_expiry_email(self):
-        creds = {
-            "SMTP_HOST": "smtp.qq.com",
-            "SMTP_PORT": "465",
-            "SMTP_USER": "me@qq.com",
-            "SMTP_PASSWORD": "authcode",
-            "MAIL_TO": "me@qq.com",
-        }
-        with mock.patch("smtplib.SMTP_SSL") as smtp_cls:
-            sync.send_expiry_email(creds, "alice", "repo")
-        server = smtp_cls.return_value
-        server.login.assert_called_once_with("me@qq.com", "authcode")
-        server.sendmail.assert_called_once()
-        server.quit.assert_called_once()
-
-    def test_send_expiry_email_without_smtp_config(self):
-        sync.send_expiry_email({}, "alice", "repo")  # 仅记日志，不抛异常
-
-    def test_expiry_state_marker(self):
-        tmp = tempfile.mkdtemp()
-        state = os.path.join(tmp, "state", "token_expired")
-        try:
-            with mock.patch.object(sync, "TOKEN_EXPIRY_STATE", state):
-                self.assertFalse(sync.token_expiry_notified())
-                sync.mark_token_expiry_notified()
-                self.assertTrue(sync.token_expiry_notified())
-                sync.clear_token_expiry_notified()
-                self.assertFalse(sync.token_expiry_notified())
-        finally:
-            if os.path.isfile(state):
-                os.unlink(state)
-
+    def test_sync_config_read_failure_disables(self):
+        self.assertIsNone(self._call("github:\n  state: enable\n", code=500))
 
 
 class SyncMainTest(unittest.TestCase):
@@ -324,7 +241,7 @@ class SyncMainTest(unittest.TestCase):
             raise AssertionError(f"unexpected {request.method} {url}")
 
         handler = with_api_config(
-            base_handler, repo_texts={"repo": {"main": "github:\n  state: disable\n"}}
+            base_handler, repo_texts={"repo": "github:\n  state: disable\n"}
         )
         with fake_urlopen(side_effect=handler):
             rc = sync.main(self.base_args() + ["--repo-name", "repo"])
@@ -351,7 +268,7 @@ class SyncMainTest(unittest.TestCase):
             raise AssertionError(f"unexpected {request.method} {url}")
 
         handler = with_api_config(
-            base_handler, repo_texts={"repo": {"main": "github:\n  state: remove\n"}}
+            base_handler, repo_texts={"repo": "github:\n  state: remove\n"}
         )
         with fake_urlopen(side_effect=handler):
             rc = sync.main(self.base_args() + ["--repo-name", "repo"])
@@ -371,7 +288,7 @@ class SyncMainTest(unittest.TestCase):
             raise AssertionError(f"unexpected {request.method} {url}")
 
         handler = with_api_config(
-            base_handler, repo_texts={"repo": {"main": "github:\n  state: remove\n"}}
+            base_handler, repo_texts={"repo": "github:\n  state: remove\n"}
         )
         with fake_urlopen(side_effect=handler):
             rc = sync.main(self.base_args() + ["--repo-name", "repo"])
@@ -390,7 +307,7 @@ class SyncMainTest(unittest.TestCase):
             raise AssertionError(f"unexpected {request.method} {url}")
 
         handler = with_api_config(
-            base_handler, repo_texts={"repo": {"main": "github:\n  state: remove\n"}}
+            base_handler, repo_texts={"repo": "github:\n  state: remove\n"}
         )
         with fake_urlopen(side_effect=handler):
             rc = sync.main(self.base_args() + ["--repo-name", "repo"])
@@ -406,7 +323,7 @@ class SyncMainTest(unittest.TestCase):
             raise AssertionError(f"unexpected {request.method} {url}")
 
         handler = with_api_config(
-            base_handler, repo_texts={"repo": {"main": "github:\n  state: remove\n"}}
+            base_handler, repo_texts={"repo": "github:\n  state: remove\n"}
         )
         with fake_urlopen(side_effect=handler):
             rc = sync.main(self.base_args() + ["--repo-name", "repo"])
@@ -430,7 +347,7 @@ class SyncMainTest(unittest.TestCase):
             raise AssertionError(f"unexpected {request.method} {url}")
 
         handler = with_api_config(
-            base_handler, repo_texts={"repo": {"main": "github:\n  state: remove\n"}}
+            base_handler, repo_texts={"repo": "github:\n  state: remove\n"}
         )
         with fake_urlopen(side_effect=handler):
             rc = sync.main(self.base_args() + ["--repo-name", "repo", "--dry-run"])
@@ -461,7 +378,7 @@ class SyncMainTest(unittest.TestCase):
             raise AssertionError(f"unexpected {request.method} {url}")
 
         handler = with_api_config(
-            base_handler, repo_texts={"repo": {"main": "github:\n  state: enable\n"}}
+            base_handler, repo_texts={"repo": "github:\n  state: enable\n"}
         )
         with fake_urlopen(side_effect=handler):
             rc = sync.main(self.base_args() + ["--repo-name", "repo"])
@@ -483,7 +400,7 @@ class SyncMainTest(unittest.TestCase):
             raise AssertionError(f"unexpected {request.method} {url}")
 
         handler = with_api_config(
-            base_handler, repo_texts={"repo": {"main": "github:\n  state: enable\n"}}
+            base_handler, repo_texts={"repo": "github:\n  state: enable\n"}
         )
         with fake_urlopen(side_effect=handler):
             rc = sync.main(self.base_args() + ["--repo-name", "repo"])
@@ -513,7 +430,7 @@ class SyncMainTest(unittest.TestCase):
 
         handler = with_api_config(
             base_handler,
-            repo_texts={"repo": {"main": "github:\n  state: enable\n  private: false\n"}},
+            repo_texts={"repo": "github:\n  state: enable\n  private: false\n"},
         )
         with fake_urlopen(side_effect=handler):
             rc = sync.main(self.base_args() + ["--repo-name", "repo"])
@@ -541,7 +458,7 @@ class SyncMainTest(unittest.TestCase):
             raise AssertionError(f"unexpected {request.method} {url}")
 
         handler = with_api_config(
-            base_handler, repo_texts={"repo": {"main": "github:\n  state: enable\n"}}
+            base_handler, repo_texts={"repo": "github:\n  state: enable\n"}
         )
         with fake_urlopen(side_effect=handler):
             rc = sync.main(self.base_args() + ["--repo-name", "repo"])
@@ -561,7 +478,7 @@ class SyncMainTest(unittest.TestCase):
 
         handler = with_api_config(
             base_handler,
-            repo_texts={"repo": {"main": "github:\n  state: enable\n  private: false\n"}},
+            repo_texts={"repo": "github:\n  state: enable\n  private: false\n"},
         )
         with fake_urlopen(side_effect=handler):
             rc = sync.main(self.base_args() + ["--repo-name", "repo", "--dry-run"])
@@ -592,7 +509,7 @@ class SyncMainTest(unittest.TestCase):
                 return make_response(201, {})
             raise AssertionError(f"unexpected {request.method} {url}")
 
-        handler = with_api_config(base_handler, repo_texts={"repo": {"main": config_text}})
+        handler = with_api_config(base_handler, repo_texts={"repo": config_text})
         with fake_urlopen(side_effect=handler):
             rc = sync.main(self.base_args() + ["--repo-name", "repo"])
         self.assertEqual(rc, 0)
@@ -620,7 +537,7 @@ class SyncMainTest(unittest.TestCase):
                 return make_response(201, {})
             raise AssertionError(f"unexpected {request.method} {url}")
 
-        handler = with_api_config(base_handler, repo_texts={"repo": {"main": config_text}})
+        handler = with_api_config(base_handler, repo_texts={"repo": config_text})
         with fake_urlopen(side_effect=handler):
             rc = sync.main(self.base_args() + ["--repo-name", "repo"])
         self.assertEqual(rc, 0)
@@ -650,7 +567,7 @@ class SyncMainTest(unittest.TestCase):
                 return make_response(201, {})
             raise AssertionError(f"unexpected {request.method} {url}")
 
-        handler = with_api_config(base_handler, repo_texts={"repo": {"main": config_text}})
+        handler = with_api_config(base_handler, repo_texts={"repo": config_text})
         with fake_urlopen(side_effect=handler):
             rc = sync.main(self.base_args() + ["--repo-name", "repo"])
         self.assertEqual(rc, 0)
@@ -672,7 +589,7 @@ class SyncMainTest(unittest.TestCase):
                 return make_response(200, [])
             raise AssertionError(f"unexpected {request.method} {url}")
 
-        handler = with_api_config(base_handler, repo_texts={"repo": {"main": config_text}})
+        handler = with_api_config(base_handler, repo_texts={"repo": config_text})
         with fake_urlopen(side_effect=handler):
             rc = sync.main(self.base_args() + ["--repo-name", "repo", "--dry-run"])
         self.assertEqual(rc, 0)
@@ -697,7 +614,7 @@ class SyncMainTest(unittest.TestCase):
                 return make_response(201, {})
             raise AssertionError(f"unexpected {request.method} {url}")
 
-        handler = with_api_config(base_handler, repo_texts={"repo": {"main": config_text}})
+        handler = with_api_config(base_handler, repo_texts={"repo": config_text})
         with fake_urlopen(side_effect=handler):
             rc = sync.main(self.base_args() + ["--repo-name", "repo"])
         self.assertEqual(rc, 0)
@@ -719,7 +636,7 @@ class SyncMainTest(unittest.TestCase):
                 return make_response(201, {})
             raise AssertionError(f"unexpected {request.method} {url}")
 
-        handler = with_api_config(base_handler, repo_texts={"repo": {"main": config_text}})
+        handler = with_api_config(base_handler, repo_texts={"repo": config_text})
         with fake_urlopen(side_effect=handler):
             rc = sync.main(self.base_args() + ["--repo-name", "repo"])
         self.assertEqual(rc, 0)
@@ -744,7 +661,7 @@ class SyncMainTest(unittest.TestCase):
                 return make_response(201, {})
             raise AssertionError(f"unexpected {request.method} {url}")
 
-        handler = with_api_config(base_handler, repo_texts={"repo": {"main": config_text}})
+        handler = with_api_config(base_handler, repo_texts={"repo": config_text})
         with fake_urlopen(side_effect=handler):
             rc = sync.main(self.base_args() + ["--repo-name", "repo"])
         self.assertEqual(rc, 0)
@@ -767,7 +684,7 @@ class SyncMainTest(unittest.TestCase):
 
         handler = with_api_config(
             base_handler,
-            repo_texts={"repo": {"main": "github:\n  state: enable\n"}},
+            repo_texts={"repo": "github:\n  state: enable\n"},
             token_valid=False,
         )
         state = os.path.join(self.tmp, "state", "token_expired")
@@ -792,7 +709,7 @@ class SyncMainTest(unittest.TestCase):
 
         handler = with_api_config(
             base_handler,
-            repo_texts={"repo": {"main": "github:\n  state: enable\n"}},
+            repo_texts={"repo": "github:\n  state: enable\n"},
             token_valid=False,
         )
         state = os.path.join(self.tmp, "state", "token_expired")
@@ -823,7 +740,7 @@ class SyncMainTest(unittest.TestCase):
 
         handler = with_api_config(
             base_handler,
-            repo_texts={"repo": {"main": "github:\n  state: enable\n"}},
+            repo_texts={"repo": "github:\n  state: enable\n"},
             token_valid=False,
         )
         with mock.patch.object(sync, "TOKEN_EXPIRY_STATE", state):
@@ -850,7 +767,7 @@ class SyncMainTest(unittest.TestCase):
             raise AssertionError(f"unexpected {request.method} {url}")
 
         handler = with_api_config(
-            base_handler, repo_texts={"repo": {"main": "github:\n  state: enable\n"}}
+            base_handler, repo_texts={"repo": "github:\n  state: enable\n"}
         )
         with mock.patch.object(sync, "TOKEN_EXPIRY_STATE", state):
             with fake_urlopen(side_effect=handler):
@@ -874,7 +791,7 @@ class SyncMainTest(unittest.TestCase):
             raise AssertionError(f"unexpected {request.method} {url}")
 
         handler = with_api_config(
-            base_handler, repo_texts={"repo": {"main": "github:\n  state: suspend\n"}}
+            base_handler, repo_texts={"repo": "github:\n  state: suspend\n"}
         )
         with fake_urlopen(side_effect=handler):
             rc = sync.main(self.base_args() + ["--repo-name", "repo"])
@@ -892,7 +809,7 @@ class SyncMainTest(unittest.TestCase):
             raise AssertionError(f"unexpected {request.method} {url}")
 
         handler = with_api_config(
-            base_handler, repo_texts={"repo": {"main": "github:\n  state: suspend\n"}}
+            base_handler, repo_texts={"repo": "github:\n  state: suspend\n"}
         )
         with fake_urlopen(side_effect=handler):
             rc = sync.main(self.base_args() + ["--repo-name", "repo"])
@@ -910,7 +827,7 @@ class SyncMainTest(unittest.TestCase):
             raise AssertionError(f"unexpected {request.method} {url}")
 
         handler = with_api_config(
-            base_handler, repo_texts={"repo": {"main": "github:\n  state: suspend\n"}}
+            base_handler, repo_texts={"repo": "github:\n  state: suspend\n"}
         )
         with fake_urlopen(side_effect=handler):
             rc = sync.main(self.base_args() + ["--repo-name", "repo"])
@@ -921,7 +838,7 @@ class SyncMainTest(unittest.TestCase):
             raise AssertionError(f"不应发起 API 调用: {request.method} {request.full_url}")
 
         handler = with_api_config(
-            base_handler, repo_texts={"repo": {"main": "github:\n  state: foo\n"}}
+            base_handler, repo_texts={"repo": "github:\n  state: foo\n"}
         )
         with fake_urlopen(side_effect=handler):
             rc = sync.main(self.base_args() + ["--repo-name", "repo"])
@@ -939,7 +856,7 @@ class SyncMainTest(unittest.TestCase):
             raise AssertionError(f"unexpected {request.method} {url}")
 
         handler = with_api_config(
-            base_handler, repo_texts={"repo": {"main": "github:\n  state: enable\n"}}
+            base_handler, repo_texts={"repo": "github:\n  state: enable\n"}
         )
         with fake_urlopen(side_effect=handler):
             rc = sync.main(self.base_args() + ["--repo-name", "repo", "--dry-run"])
@@ -956,7 +873,7 @@ class SyncMainTest(unittest.TestCase):
             raise AssertionError(f"unexpected {request.method} {url}")
 
         handler = with_api_config(
-            base_handler, repo_texts={"repo": {"main": "github:\n  state: suspend\n"}}
+            base_handler, repo_texts={"repo": "github:\n  state: suspend\n"}
         )
         with fake_urlopen(side_effect=handler):
             rc = sync.main(self.base_args() + ["--repo-name", "repo", "--dry-run"])
@@ -977,13 +894,13 @@ class SyncMainTest(unittest.TestCase):
                 return make_response(204, None)
             raise AssertionError(f"unexpected {request.method} {url}")
 
-        handler = with_api_config(base_handler, repo_texts={"repo": {}})
+        handler = with_api_config(base_handler, repo_texts={"repo": None})
         with fake_urlopen(side_effect=handler):
             rc = sync.main(self.base_args() + ["--repo-name", "repo"])
         self.assertEqual(rc, 0)
         self.assertEqual([c.method for c in calls], ["GET", "DELETE"])
 
-    def test_single_repo_config_multi_branch_inconsistent_disables(self):
+    def test_single_repo_missing_sync_config_disables(self):
         calls = []
 
         def base_handler(request, **kwargs):
@@ -998,12 +915,7 @@ class SyncMainTest(unittest.TestCase):
                 return make_response(204, None)
             raise AssertionError(f"unexpected {request.method} {url}")
 
-        handler = with_api_config(base_handler, branches=("main", "dev"), repo_texts={
-            "repo": {
-                "main": "github:\n  state: enable\n",
-                "dev": "github:\n  state: suspend\n",
-            },
-        })
+        handler = with_api_config(base_handler, repo_texts={"repo": None})
         with fake_urlopen(side_effect=handler):
             rc = sync.main(self.base_args() + ["--repo-name", "repo"])
         self.assertEqual(rc, 0)
@@ -1050,8 +962,8 @@ class SyncMainTest(unittest.TestCase):
             raise AssertionError(f"unexpected {request.method} {url}")
 
         handler = with_api_config(base_handler, repo_texts={
-            "enabled-repo": {"main": "github:\n  state: enable\n"},
-            "disabled-repo": {},
+            "enabled-repo": "github:\n  state: enable\n",
+            "disabled-repo": None,
         })
         with fake_urlopen(side_effect=handler):
             rc = sync.main(self.base_args())

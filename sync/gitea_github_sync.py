@@ -3,14 +3,13 @@
 """Gitea -> GitHub 自动镜像供给脚本（幂等，无需 CI）。
 
 职责：
-  1. 读取仓库主目录 .github-sync.yml（固定位置/文件名），按 github.state 收敛到目标状态：
+  1. 读取 sync-config 分支根目录的 .github-sync.yml，按 github.state 收敛到目标状态：
      enable   - GitHub 无同名仓库则创建（private 默认 true）；Push Mirror 缺失则创建（保留已存在者）
      suspend  - 删除指向本方案 GitHub 仓库的 Gitea Push Mirror；GitHub 仓库保留不删
      disable  - 同 suspend：删除 Push Mirror，不创建、不改动 GitHub 仓库
      remove   - 删除指向本方案 GitHub 仓库的 Push Mirror，并删除 GitHub 仓库
      （缺省/未配置）- 等同 disable：删除 Push Mirror，保留 GitHub 仓库
-     多分支规则：仅当全部分支都有该文件且内容一致（忽略注释）时才执行策略；
-     任一分支缺失或不一致 → 按 disable 处理（不报错）。state 值非法时报错。
+     配置固定读取 sync-config 分支；分支或文件不存在 → 按 disable 处理（不报错）。state 值非法时报错。
   2. state=enable 时检查 GitHub 仓库是否存在：不存在则以 private=true（默认）创建（description 与 Gitea 一致）；
      已存在则按配置收敛可见性（PATCH）、默认分支与 description。
   3. state=enable 时检查 Gitea Push Mirror 是否存在，不存在则创建。
@@ -26,7 +25,7 @@
 
   --dry-run 只打印将执行的动作，不发起任何创建/删除（推荐先预览再执行）。
 
-仓库级配置：固定为仓库主目录 .github-sync.yml（不使用其他位置/文件名，见 examples/github-sync.yml）：
+仓库级配置：固定为 orphan 分支 sync-config 根目录的 .github-sync.yml（见 examples/github-sync.yml）：
   github:
     state: enable    # enable=创建 GitHub 仓库并保留/补齐 Push Mirror
                      # suspend/disable=删除 Gitea Push Mirror（保留 GitHub 仓库，停止更新）
@@ -35,8 +34,7 @@
     private: true    # GitHub 云端仓库可见性；默认 true（私有）
     default_branch: no-ci  # 可选；同时设置 Gitea 与 GitHub 云端仓库默认分支（未配置则不改动）
 
-多分支：仅当全部分支都有 .github-sync.yml 且内容一致（忽略注释）时才执行策略；
-任一分支缺失或不一致 → 按 disable 处理（不报错）。
+配置分支：只读 orphan 分支 sync-config 的根目录 .github-sync.yml；分支或文件不存在 → 按 disable 处理（不报错）。
 
 凭据来源（优先级从高到低，详见 README）：
   1. --credentials 指定的本地文件
@@ -84,6 +82,7 @@ GITHUB_API_VERSION = "2022-11-28"
 PUSH_MIRROR_INTERVAL = "8h0m0s"  # Gitea 定时兜底同步间隔
 DEFAULT_CREDENTIALS = "~/.config/gitea-push-github/gitea-push-github.env"
 REPO_CONFIG = ".github-sync.yml"
+CONFIG_BRANCH = "sync-config"  # 配置所在的 orphan 分支（仅含本文件）
 PAGE_SIZE = 50
 
 # github.state 合法值；disable 与 suspend 等价，详见 config_state()
@@ -477,56 +476,20 @@ def gitea_list_repos(api_url, owner, token):
     return repos
 
 
-def gitea_list_branches(api_url, owner, repo, token):
-    """分页获取仓库全部分支名；失败返回 None。"""
-    names = []
-    page = 1
-    while True:
-        url = (
-            f"{api_url}/{GITEA_API_PREFIX}/repos/{quote(owner)}/{quote(repo)}/branches"
-            f"?page={page}&limit={PAGE_SIZE}"
-        )
-        code, payload = http_request("GET", url, gitea_headers(token))
-        if code != 200:
-            reason = payload.get("message", payload) if isinstance(payload, dict) else payload
-            log(f"分支列表获取失败 (HTTP {code}): {reason}")
-            return None
-        if not isinstance(payload, list) or not payload:
-            break
-        names.extend(
-            item.get("name") for item in payload
-            if isinstance(item, dict) and item.get("name")
-        )
-        if len(payload) < PAGE_SIZE:
-            break
-        page += 1
-    return names
-
-
 def load_repo_config_via_api(gitea_api_url, owner, repo, token):
-    """按规则读取仓库统一配置（固定仓库主目录 .github-sync.yml）。
+    """读取仓库配置：固定 sync-config 分支根目录的 .github-sync.yml。
 
-    多分支规则：仅当全部分支都有 .github-sync.yml 且内容一致（忽略注释，按解析结果
-    比较）时返回解析后的配置；任一分支缺失或不一致 → 返回 None（按 disable 处理，
-    不报错）。分支列表获取失败同样返回 None（按 disable 处理）。
+    该分支是 orphan 分支（只有一个根提交，仅含本文件），与代码分支互不相干；
+    不再要求所有代码分支都带配置。分支或文件不存在 → 返回 None（按 disable 处理，
+    不报错）；读取失败同样返回 None。
     """
-    branches = gitea_list_branches(gitea_api_url, owner, repo, token)
-    if not branches:
+    text = gitea_get_file(
+        gitea_api_url, owner, repo, REPO_CONFIG, CONFIG_BRANCH, token
+    )
+    if text is None:
+        log(f"{owner}/{repo}: 未找到 {CONFIG_BRANCH} 分支的 {REPO_CONFIG}，按 disable 处理")
         return None
-    texts = []
-    for branch in branches:
-        text = gitea_get_file(gitea_api_url, owner, repo, REPO_CONFIG, branch, token)
-        if text is None:
-            log(f"{owner}/{repo}: 分支 {branch} 缺少 {REPO_CONFIG}，按 disable 处理")
-            return None
-        texts.append(text)
-    parsed = [parse_repo_config_text(text) for text in texts]
-    first = parsed[0]
-    for index, item in enumerate(parsed[1:], start=1):
-        if item != first:
-            log(f"{owner}/{repo}: 分支间 {REPO_CONFIG} 内容不一致（忽略注释），按 disable 处理")
-            return None
-    return first
+    return parse_repo_config_text(text)
 
 
 def gitea_get_file(api_url, owner, repo, path, ref, token):
@@ -637,10 +600,10 @@ def suspend_push_mirror(api_url, owner, repo, token, remote_address, dry_run=Fal
 
 
 def ensure_repo(owner, repo, creds, dry_run=False):
-    """按仓库主目录 .github-sync.yml 的 github.state 幂等收敛到目标状态。返回是否成功。
+    """按 sync-config 分支 .github-sync.yml 的 github.state 幂等收敛到目标状态。返回是否成功。
 
-    配置固定为仓库主目录 .github-sync.yml；多分支仓库仅当全部分支都有该文件且内容
-    一致（忽略注释）时执行策略，否则按 disable 处理（不报错）。
+    配置固定为 orphan 分支 sync-config 根目录的 .github-sync.yml；分支或文件不存在
+    时按 disable 处理（不报错）。
 
     state:
       enable  - GitHub 仓库缺失则创建（description 与 Gitea 一致）、已存在则按配置收敛可见性/默认分支/description；Gitea 默认分支也按配置收敛；Push Mirror 缺失则创建（保留已存在者）
@@ -654,7 +617,7 @@ def ensure_repo(owner, repo, creds, dry_run=False):
     gitea_api_url = (creds.get("GITEA_API_URL") or "").rstrip("/")
     gitea_token = creds.get("GITEA_TOKEN")
 
-    # 读取仓库级配置：固定经 Gitea API 读取仓库主目录 .github-sync.yml（多分支一致性校验）
+    # 读取仓库级配置：固定经 Gitea API 读取 sync-config 分支的 .github-sync.yml
     config = load_repo_config_via_api(gitea_api_url, owner, repo, gitea_token)
 
     try:
